@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""px6 — обёртка над API proxy6.net.
+
+Печатает только id, страну, host:port и срок. Ключ API и логин/пароль прокси
+читаются внутри процесса, наружу не выводятся никогда.
+
+    px6 list [--all] [--country xx] [--json]
+    px6 use <id|xx|best> [--port N]   поднять локальный SOCKS5 и отдать url
+    px6 off|current|test
+    px6 balance|check <sel>|buy|prolong|delete|bind|unbind|countries
+"""
+
+import argparse
+import base64
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SECRETS = Path(os.environ.get("PX6_SECRETS", HOME / ".agents/secrets/secrets.yaml"))
+CACHE = Path(os.environ.get("PX6_CACHE", HOME / ".cache/px6"))
+STATE = CACHE / "current.json"
+BASE = "https://px6.link/api"
+
+
+# ---------------------------------------------------------------- api
+
+def api_key():
+    try:
+        out = subprocess.run(
+            ["sops", "-d", "--extract", '["proxy6"]["key"]', str(SECRETS)],
+            capture_output=True, text=True, timeout=60,
+        )
+    except FileNotFoundError:
+        sys.exit("px6: нет sops в PATH")
+    if out.returncode != 0 or not out.stdout.strip():
+        sys.exit(f"px6: не смог прочитать ключ из {SECRETS}")
+    return out.stdout.strip()
+
+
+def api(method, **params):
+    q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    url = f"{BASE}/{api_key()}/{method}" + (f"?{q}" if q else "")
+    req = urllib.request.Request(url, headers={"User-Agent": "px6-cli"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"px6: запрос не прошёл: {e}")
+    if d.get("status") != "yes":
+        sys.exit(f"px6: {d.get('error')} (код {d.get('error_id')})")
+    return d
+
+
+def proxies(state="all"):
+    d = api("getproxy", state=state)
+    return list((d.get("list") or {}).values())
+
+
+def pick(selector):
+    items = proxies()
+    sel = selector.strip().lower()
+    alive = [p for p in items if p.get("active") == "1"]
+    if sel.isdigit():
+        for p in items:
+            if p["id"] == sel:
+                return p
+        sys.exit(f"px6: прокси {sel} нет в списке")
+    pool = [p for p in alive if p.get("country") == sel]
+    if not pool:
+        sys.exit(f"px6: нет активных прокси в {sel}")
+    pool.sort(key=lambda p: int(p.get("unixtime_end") or 0), reverse=True)
+    return pool[0]
+
+
+def public_ip():
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=15) as r:
+            return r.read().decode().strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ---------------------------------------------------------------- socks helpers
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("peer closed")
+        buf += chunk
+    return buf
+
+
+def socks_read_reply(sock):
+    _ver, rep, _rsv, atyp = recv_exact(sock, 4)
+    if atyp == 1:
+        recv_exact(sock, 4)
+    elif atyp == 4:
+        recv_exact(sock, 16)
+    elif atyp == 3:
+        recv_exact(sock, recv_exact(sock, 1)[0])
+    recv_exact(sock, 2)
+    return rep
+
+
+def socks_upstream(sock, host, port, user, pwd):
+    sock.sendall(b"\x05\x02\x00\x02")
+    _ver, meth = recv_exact(sock, 2)
+    if meth == 2:
+        u, p = user.encode(), pwd.encode()
+        sock.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+        _v, st = recv_exact(sock, 2)
+        if st != 0:
+            raise OSError("socks: auth rejected")
+    elif meth != 0:
+        raise OSError("socks: no acceptable auth method")
+    h = host.encode()
+    sock.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + port.to_bytes(2, "big"))
+    rep = socks_read_reply(sock)
+    if rep != 0:
+        raise OSError(f"socks: connect failed ({rep})")
+
+
+def http_upstream(sock, host, port, user, pwd):
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    auth = base64.b64encode(f"{user}:{pwd}".encode()).decode()
+    req = (
+        f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        f"Proxy-Authorization: Basic {auth}\r\n\r\n"
+    )
+    sock.sendall(req.encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(2048)
+        if not chunk:
+            raise OSError("http proxy closed")
+        buf += chunk
+        if len(buf) > 8192:
+            raise OSError("http proxy: bad reply")
+    line = buf.split(b"\r\n", 1)[0].decode("latin1")
+    if " 200" not in line:
+        raise OSError(f"http proxy: {line}")
+
+
+def upstream_socket(p, host, port, timeout=15):
+    kind = p.get("type", "auto")
+    user, pwd = p.get("user", ""), p.get("pass", "")
+    modes = ["socks", "http"] if kind in ("auto", "socks", "http") else ["socks"]
+    if kind == "http":
+        modes = ["http"]
+    elif kind == "socks":
+        modes = ["socks"]
+    last = None
+    for mode in modes:
+        s = socket.create_connection((p["host"], int(p["port"])), timeout=timeout)
+        try:
+            if mode == "socks":
+                socks_upstream(s, host, port, user, pwd)
+            else:
+                http_upstream(s, host, port, user, pwd)
+            return s
+        except OSError as e:
+            last = e
+            s.close()
+    raise OSError(f"не смог пробиться через прокси: {last}")
+
+
+# ---------------------------------------------------------------- local relay
+
+def relay_conn(client, p):
+    try:
+        client.settimeout(30)
+        greeting = recv_exact(client, 2)
+        if greeting[0] != 5:
+            return
+        nmethods = greeting[1]
+        if nmethods:
+            recv_exact(client, nmethods)
+        client.sendall(b"\x05\x00")
+        _ver, cmd, _rsv, atyp = recv_exact(client, 4)
+        if cmd != 1:
+            client.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
+            return
+        if atyp == 1:
+            host = socket.inet_ntoa(recv_exact(client, 4))
+        elif atyp == 4:
+            host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
+        elif atyp == 3:
+            host = recv_exact(client, recv_exact(client, 1)[0]).decode()
+        else:
+            client.sendall(b"\x05\x08\x00\x01" + b"\x00" * 6)
+            return
+        port = int.from_bytes(recv_exact(client, 2), "big")
+        try:
+            up = upstream_socket(p, host, port)
+        except OSError:
+            client.sendall(b"\x05\x05\x00\x01" + b"\x00" * 6)
+            return
+        client.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
+        client.settimeout(None)
+        up.settimeout(None)
+        sockets = [client, up]
+        while True:
+            r, _w, x = select.select(sockets, [], sockets, 300)
+            if x or not r:
+                break
+            for s in r:
+                other = up if s is client else client
+                data = s.recv(65536)
+                if not data:
+                    return
+                other.sendall(data)
+    except Exception as e:  # noqa: BLE001
+        try:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            with open(CACHE / "relay.log", "a") as fh:
+                fh.write(f"{time.strftime('%F %T')} {type(e).__name__}: {e}\n")
+        except OSError:
+            pass
+    finally:
+        try:
+            client.close()
+        except OSError:
+            pass
+
+
+def serve(p, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(64)
+    while True:
+        try:
+            client, _addr = srv.accept()
+        except OSError:
+            continue
+        threading.Thread(target=relay_conn, args=(client, p), daemon=True).start()
+
+
+def free_port(preferred=None):
+    for candidate in ([preferred] if preferred else []) + list(range(7891, 7999)):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", candidate))
+            s.close()
+            return candidate
+        except OSError:
+            s.close()
+    sys.exit("px6: нет свободного локального порта")
+
+
+def state():
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def save_state(d):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(d))
+    os.chmod(STATE, 0o600)
+
+
+def running(st):
+    if not st:
+        return False
+    try:
+        os.kill(st["pid"], 0)
+    except OSError:
+        return False
+    s = socket.socket()
+    try:
+        s.connect(("127.0.0.1", st["port"]))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def start(p, port_pref=None):
+    st = state()
+    if st and st.get("id") == p["id"] and running(st):
+        return st
+    if st and running(st):
+        stop(st)
+    port = free_port(port_pref)
+    if os.fork() > 0:
+        for _ in range(80):
+            time.sleep(0.05)
+            now = state()
+            if now and now.get("port") == port and running(now):
+                return now
+        sys.exit("px6: релей не поднялся")
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    save_state({"id": p["id"], "port": port, "pid": os.getpid(),
+                "country": p.get("country"), "host": p["host"],
+                "url": f"socks5h://127.0.0.1:{port}"})
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        serve(p, port)
+    finally:
+        os._exit(0)
+
+
+
+def stop(st):
+    try:
+        os.kill(st["pid"], 15)
+    except OSError:
+        pass
+    for _ in range(30):
+        try:
+            os.kill(st["pid"], 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    try:
+        STATE.unlink()
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- http probe
+
+def probe(url, port):
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    s = socket.create_connection(("127.0.0.1", port), timeout=25)
+    s.sendall(b"\x05\x01\x00")
+    if recv_exact(s, 2)[1] != 0:
+        sys.exit("px6: релей просит авторизацию")
+    h = host.encode()
+    s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + (u.port or 80).to_bytes(2, "big"))
+    if socks_read_reply(s) != 0:
+        sys.exit("px6: релей не пустил")
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+              "User-Agent: px6-cli\r\nConnection: close\r\nAccept: */*\r\n\r\n".encode())
+    buf = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    head, _, body = buf.partition(b"\r\n\r\n")
+    return head.split(b"\r\n")[0].decode("latin1"), body.decode("utf-8", "replace").strip()
+
+
+# ---------------------------------------------------------------- commands
+
+def fmt(p):
+    days = ""
+    if p.get("unixtime_end"):
+        days = time.strftime("%Y-%m-%d", time.localtime(int(p["unixtime_end"])))
+    return (f"{p['id']:>9}  {p.get('country',''):<2}  "
+            f"{p['host'] + ':' + str(p['port']):<20}  {p.get('type',''):<5}  "
+            f"{'on ' if p.get('active')=='1' else 'off'}  {days}  {p.get('descr','')}")
+
+
+def cmd_list(a):
+    items = proxies() if a.all else [p for p in proxies() if p.get("active") == "1"]
+    if a.country:
+        items = [p for p in items if p.get("country") == a.country.lower()]
+    if a.json:
+        print(json.dumps([{k: p.get(k) for k in
+                           ("id", "country", "host", "port", "type", "active",
+                            "date_end", "descr")} for p in items], indent=1))
+        return
+    cur = state() or {}
+    print(f"{'id':>9}  cc  host:port        type   st   до          descr")
+    for p in items:
+        mark = "*" if cur.get("id") == p["id"] else " "
+        print(mark + fmt(p))
+    print(f"\nвсего: {len(items)}")
+
+
+def cmd_use(a):
+    p = pick(a.target)
+    if p.get("active") != "1":
+        sys.exit(f"px6: прокси {p['id']} неактивен (истёк {p.get('date_end')})")
+    st = start(p, a.port)
+    print(st["url"])
+    print(f"прокси {p['id']} · {p.get('country')} · до {p.get('date_end')}", file=sys.stderr)
+
+
+def cmd_off(a):
+    st = state()
+    if not st:
+        print("px6: релей не запущен")
+        return
+    stop(st)
+    print("px6: выключил")
+
+
+def cmd_current(a):
+    st = state()
+    if not running(st):
+        print("px6: релей не запущен")
+        return
+    print(st["url"])
+    print(f"прокси {st['id']} · {st.get('country')} · pid {st['pid']}", file=sys.stderr)
+
+
+def cmd_test(a):
+    st = state()
+    if not running(st):
+        sys.exit("px6: сначала px6 use <id>")
+    status, body = probe(a.url if a.url.startswith("http://") else "http://api.ipify.org/", st["port"])
+    print(f"{status} · exit ip: {body}")
+
+
+def cmd_env(a):
+    st = state()
+    if not running(st):
+        sys.exit("px6: сначала px6 use <id|xx>")
+    url = st["url"]
+    for name in ("ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        print(f"export {name}={url}")
+    print("export NO_PROXY=localhost,127.0.0.1,::1")
+
+
+def cmd_balance(a):
+    d = api("getproxy", state="active")
+    print(f"{d.get('balance')} {d.get('currency')} · активных прокси: {len(d.get('list') or {})}")
+
+
+def cmd_check(a):
+    p = pick(a.target)
+    d = api("check", ids=p["id"])
+    print(f"{p['id']} {p.get('country')} {p['host']}:{p['port']} — "
+          f"{'ok' if d.get('proxy_status') else 'dead'}")
+
+
+def cmd_buy(a):
+    d = api("buy", count=a.count, period=a.period, country=a.country, version=a.version,
+            descr=a.descr, nokey=1)
+    print(f"куплено {d.get('count')} за {d.get('price')} {d.get('currency')}, "
+          f"баланс {d.get('balance')}")
+    for p in (d.get("list") or {}).values():
+        print(fmt(p))
+
+
+def cmd_prolong(a):
+    d = api("prolong", ids=a.ids, period=a.period, nokey=1)
+    print(f"продлено {d.get('count')} за {d.get('price')} {d.get('currency')}, "
+          f"баланс {d.get('balance')}")
+    for p in (d.get("list") or {}).values():
+        print(f"{p['id']}: до {p.get('date_end')}")
+
+
+def cmd_delete(a):
+    if not a.yes:
+        sys.exit("px6: удаление — добавь --yes")
+    d = api("delete", ids=a.ids)
+    print(f"удалено: {d.get('count')}")
+
+
+def cmd_bind(a):
+    ip = a.ip or public_ip()
+    if not ip:
+        sys.exit("px6: не узнал внешний IP")
+    api("ipauth", ip=ip)
+    print(f"привязал {ip} ко всем прокси (логин/пароль больше не нужны)")
+
+
+def cmd_unbind(a):
+    api("ipauth", ip="delete")
+    print("снял привязку IP")
+
+
+def cmd_countries(a):
+    d = api("getcountry", version=a.version)
+    print(" ".join(d.get("list") or []))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="px6", description="proxy6 без секретов в выводе")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list", help="список прокси")
+    p.add_argument("--all", action="store_true", help="включая истёкшие")
+    p.add_argument("--country")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("use", help="поднять локальный SOCKS5 на выбранном прокси")
+    p.add_argument("target", help="id, страна (us/nl/ee/pl) или best")
+    p.add_argument("--port", type=int)
+    p.set_defaults(func=cmd_use)
+
+    for name, fn, hlp in (("off", cmd_off, "погасить релей"),
+                          ("current", cmd_current, "показать текущий url"),
+                          ("env", cmd_env, "export-строки для шелла"),
+                          ("balance", cmd_balance, "баланс аккаунта")):
+        s = sub.add_parser(name, help=hlp)
+        s.set_defaults(func=fn)
+
+    p = sub.add_parser("test", help="проверить релей и показать внешний IP")
+    p.add_argument("--url", default="http://api.ipify.org/")
+    p.set_defaults(func=cmd_test)
+
+    p = sub.add_parser("check", help="жив ли прокси (по данным proxy6)")
+    p.add_argument("target")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("buy", help="купить прокси")
+    p.add_argument("--country", required=True)
+    p.add_argument("--count", type=int, default=1)
+    p.add_argument("--period", type=int, default=7)
+    p.add_argument("--version", default="4")
+    p.add_argument("--descr", default="px6")
+    p.set_defaults(func=cmd_buy)
+
+    p = sub.add_parser("prolong", help="продлить")
+    p.add_argument("ids", help="id через запятую")
+    p.add_argument("--period", type=int, default=7)
+    p.set_defaults(func=cmd_prolong)
+
+    p = sub.add_parser("delete", help="удалить")
+    p.add_argument("ids")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_delete)
+
+    p = sub.add_parser("bind", help="привязать внешний IP (ipauth)")
+    p.add_argument("--ip")
+    p.set_defaults(func=cmd_bind)
+
+    sub.add_parser("unbind", help="снять привязку IP").set_defaults(func=cmd_unbind)
+
+    p = sub.add_parser("countries", help="страны, где есть прокси")
+    p.add_argument("--version", default="4")
+    p.set_defaults(func=cmd_countries)
+
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()
