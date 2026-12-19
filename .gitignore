@@ -9,6 +9,7 @@ login.txt
 
 # Local deployment config
 .env
+/deploy/share-files/.htpasswd-map
 
 # local one-off artifacts
 charts/
