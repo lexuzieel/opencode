@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     volumes:
       - ../../share:/usr/share/nginx/html:ro
+      # The shared sitemap and tree always read the canonical repository files.
+      - ../../../projects/redraft-seo/en/sitemap:/usr/share/nginx/html/redraft-seo/sitemap:ro
       - ./default.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
       - gateway
